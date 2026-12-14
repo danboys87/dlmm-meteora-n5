@@ -230,7 +230,7 @@ function dashboardStatus(cfg, runtime = {}) {
     position: state.position,
     lastCycle: runtime.lastCycle || null,
     screener: runtime.lastCycle?.screener || runtime.screener || null,
-    history: state.history.slice(-100).reverse(),
+    history: [...state.history].reverse(),
   };
 }
 
