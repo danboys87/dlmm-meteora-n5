@@ -234,7 +234,7 @@ function dashboardStatus(cfg, runtime = {}) {
   };
 }
 
-function dashboardHtml(cfg, runtime, csrfToken, notice = '') {
+function dashboardHtml(cfg, runtime, csrfToken, notice = '', monthParam = '') {
   const st = dashboardStatus(cfg, runtime);
   const pos = st.position;
   const money = (v) => `${v < 0 ? '-' : ''}$${Math.abs(v).toFixed(2)}`;
@@ -277,7 +277,11 @@ function dashboardHtml(cfg, runtime, csrfToken, notice = '') {
   const scrMeta = scr ? `${scr.checked} pool dicek · ${scr.basicPass} lolos filter dasar` : '';
   // Kalender PnL bulan berjalan (WIB) dari riwayat close.
   const nowWib = new Date(Date.now() + 7 * 3600_000);
-  const y = nowWib.getUTCFullYear(), m = nowWib.getUTCMonth();
+  const mp = /^(\d{4})-(\d{2})$/.exec(monthParam || '');
+  const y = mp ? +mp[1] : nowWib.getUTCFullYear();
+  const m = mp ? Math.min(11, Math.max(0, +mp[2] - 1)) : nowWib.getUTCMonth();
+  const prevM = new Date(Date.UTC(y, m - 1, 1)), nextM = new Date(Date.UTC(y, m + 1, 1));
+  const ym = (d) => `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
   const daysInMonth = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
   const firstDow = (new Date(Date.UTC(y, m, 1)).getUTCDay() + 6) % 7;
   const byDay = {};
@@ -288,7 +292,7 @@ function dashboardHtml(cfg, runtime, csrfToken, notice = '') {
       byDay[d.getUTCDate()] = (byDay[d.getUTCDate()] || 0) + (h.pnlUsd || 0);
     }
   }
-  const monthName = nowWib.toLocaleString('id-ID', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+  const monthName = new Date(Date.UTC(y, m, 1)).toLocaleString('id-ID', { month: 'long', year: 'numeric', timeZone: 'UTC' });
   const calCells = Array.from({ length: firstDow }, () => '<div class="cell blank"></div>').join('')
     + Array.from({ length: daysInMonth }, (_, i) => {
       const d = i + 1, v = byDay[d];
@@ -337,6 +341,7 @@ function dashboardHtml(cfg, runtime, csrfToken, notice = '') {
   .cell.blank{background:transparent;border:0}
   .dow{display:grid;grid-template-columns:repeat(7,1fr);gap:5px;color:#66738c;font-size:11px;text-align:center;margin-bottom:5px}
   .rules{margin:0;padding-left:18px;line-height:1.9}
+  .nav{color:#7db4ff;text-decoration:none;font-size:20px;padding:0 6px}
 </style></head>
 <body><div class="wrap">
   <div class="head"><h1>DLMM Meteora N5</h1><span class="badge${cfg.liveTrading ? ' live' : ''}">${cfg.liveTrading ? 'LIVE' : 'DRY RUN'}</span></div>
@@ -372,7 +377,7 @@ function dashboardHtml(cfg, runtime, csrfToken, notice = '') {
     <div class="card">${hist}</div>
   </section>
   <section class="panel" id="tab-kalender">
-    <div class="row"><strong>${monthName}</strong><strong class="${cls(monthPnl)}">${signed(monthPnl)}</strong></div>
+    <div class="row"><span><a class="nav" href="/?month=${ym(prevM)}#kalender">‹</a> <strong>${monthName}</strong> <a class="nav" href="/?month=${ym(nextM)}#kalender">›</a></span><strong class="${cls(monthPnl)}">${signed(monthPnl)}</strong></div>
     <div class="dow"><span>Sen</span><span>Sel</span><span>Rab</span><span>Kam</span><span>Jum</span><span>Sab</span><span>Min</span></div>
     <div class="cal">${calCells}</div>
   </section>
@@ -432,7 +437,7 @@ function createDashboardServer(cfg, runtime = {}, options = {}) {
           ? `Ambang Fee/TVL 30m disimpan: ${fmtPct(url.searchParams.get('saved'))}. Berlaku mulai siklus berikutnya.`
           : '';
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-        return res.end(dashboardHtml(cfg, runtime, csrfToken, notice));
+        return res.end(dashboardHtml(cfg, runtime, csrfToken, notice, url.searchParams.get('month') || ''));
       }
       if (req.method === 'GET' && url.pathname === '/api/status') {
         res.writeHead(200, { 'content-type': 'application/json' });
