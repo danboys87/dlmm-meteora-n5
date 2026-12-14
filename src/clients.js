@@ -16,27 +16,19 @@ async function getJSON(url, { timeoutMs = 15000 } = {}, tries = 2) {
   throw lastErr;
 }
 
-// Universe pool yang memenuhi ambang TVL + fee/TVL di sisi server, semua halaman,
-// supaya pool kecil berasio tinggi tidak menenggelamkan pool >= $10k.
+// Universe screener: 100 pool TVL >= ambang dengan Fee/TVL 30m tertinggi,
+// supaya tab Screener menampilkan kandidat teratas beserta alasan gagalnya
+// (bukan hanya pool yang sudah lolos ambang Fee/TVL). Filter lengkap tetap
+// diterapkan lokal di strategy.basicFilterReasons.
 async function fetchUniverse(cfg) {
-  const seen = new Map();
-  const query = async (filter, sort, page = 1) => {
-    const u = new URL('https://dlmm.datapi.meteora.ag/pools');
-    u.searchParams.set('page', page);
-    u.searchParams.set('page_size', 100);
-    u.searchParams.set('sort_by', sort);
-    if (filter) u.searchParams.set('filter_by', filter);
-    const j = await getJSON(u.toString(), { timeoutMs: 20000 });
-    if (!Array.isArray(j.data)) throw new Error('respons Meteora pools tidak valid');
-    for (const p of j.data) if (p.address) seen.set(p.address, p);
-    if (seen.size > 5000) throw new Error('batas aman screener: >5000 pool');
-    return j;
-  };
-  const filter = `tvl>=${cfg.minTvlUsd} && fee_tvl_ratio_30m>=${cfg.feeTvl30mPct}`;
-  const first = await query(filter, 'fee_30m:desc');
-  const pages = Math.min(Number(first.pages) || 1, 50);
-  for (let page = 2; page <= pages; page++) await query(filter, 'fee_30m:desc', page);
-  return [...seen.values()];
+  const u = new URL('https://dlmm.datapi.meteora.ag/pools');
+  u.searchParams.set('page', 1);
+  u.searchParams.set('page_size', 100);
+  u.searchParams.set('sort_by', 'fee_tvl_ratio_30m:desc');
+  u.searchParams.set('filter_by', `tvl>=${cfg.minTvlUsd}`);
+  const j = await getJSON(u.toString(), { timeoutMs: 20000 });
+  if (!Array.isArray(j.data)) throw new Error('respons Meteora pools tidak valid');
+  return j.data.filter((p) => p.address);
 }
 
 async function fetchPool(address) {

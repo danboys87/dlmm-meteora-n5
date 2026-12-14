@@ -271,7 +271,7 @@ function dashboardHtml(cfg, runtime, csrfToken, notice = '') {
     </div>`).join('') : '<div class="empty">Belum ada posisi close</div>';
   const scr = st.screener;
   const scrRows = scr?.candidates?.length ? scr.candidates.map((c) => `
-    <div class="hrow"><span>${escapeHtml(c.name)} <small>${escapeHtml(c.status)}</small></span>
+    <div class="hrow"><span>${escapeHtml(c.name)} <small>TVL $${c.tvlUsd ? Math.round(c.tvlUsd/1000)+'rb' : '-'} · bin ${c.binStep ?? '-'} · ${escapeHtml(c.status)}</small></span>
     <strong>${c.feeTvl30mPct != null ? fmtPct(Number(c.feeTvl30mPct).toFixed(2)) : '-'}</strong></div>`).join('')
     : '<div class="empty">Belum ada hasil screener</div>';
   const scrMeta = scr ? `${scr.checked} pool dicek · ${scr.basicPass} lolos filter dasar` : '';
