@@ -1,0 +1,377 @@
+'use strict';
+const http = require('http');
+const crypto = require('crypto');
+const strategy = require('./strategy');
+const clients = require('./clients');
+const { FEE_TVL_PRESETS } = require('./config');
+const { loadState, saveState, killSwitchFile } = require('./state');
+const { effectiveConfig, resolveFeeTvl, saveFeeTvlPreset, normalizeFeeTvlPreset } = require('./settings');
+
+function log(msg) {
+  console.log(`[${new Date().toISOString()}] ${msg}`);
+}
+
+async function notify(cfg, text) {
+  if (!cfg.telegramBotToken || !cfg.telegramChatId) return;
+  try {
+    await fetch(`https://api.telegram.org/bot${cfg.telegramBotToken}/sendMessage`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ chat_id: cfg.telegramChatId, text }),
+      signal: AbortSignal.timeout(10000),
+    });
+  } catch (e) { log(`telegram gagal: ${e.message}`); }
+}
+
+function poolPrice(pool) {
+  // datapi: current_price = harga token_x dalam token_y (SOL) untuk pool X-SOL.
+  const p = Number(pool?.current_price);
+  return p > 0 ? p : null;
+}
+
+async function screen(cfg) {
+  const universe = await clients.fetchUniverse(cfg);
+  const basic = universe
+    .map((p) => ({ pool: p, reasons: strategy.basicFilterReasons(p, cfg) }))
+    .filter((r) => r.reasons.length === 0)
+    .sort((a, b) => (strategy.feeTvl30m(b.pool) || 0) - (strategy.feeTvl30m(a.pool) || 0));
+  log(`screener: ${universe.length} pool dicek, ${basic.length} lolos filter dasar (Fee/TVL 30m >= ${cfg.feeTvl30mPct}%)`);
+  for (const { pool } of basic.slice(0, 20)) {
+    const { pump1h, pump24h } = await clients.pumpChanges(pool.address);
+    const pr = strategy.pumpReasons(pump1h, pump24h, cfg);
+    if (pr.length) { log(`  skip ${pool.name}: ${pr.join('; ')}`); continue; }
+    const report = await clients.fetchRugCheck(pool.token_x.address);
+    const rr = strategy.rugcheckReasons(report, cfg);
+    if (rr.length) { log(`  skip ${pool.name}: ${rr.join('; ')}`); continue; }
+    log(`  PASS ${pool.name} fee/TVL30m=${strategy.feeTvl30m(pool).toFixed(2)}% TVL=$${Number(pool.tvl).toFixed(0)}`);
+    return pool;
+  }
+  return null;
+}
+
+function dayPnlUsd(state, nowMs = Date.now()) {
+  const day = new Date(nowMs).toISOString().slice(0, 10);
+  return state.history
+    .filter((h) => h.closedAt && h.closedAt.slice(0, 10) === day)
+    .reduce((s, h) => s + (h.pnlUsd || 0), 0);
+}
+
+async function openPosition(cfg, state, pool, live) {
+  const equity = cfg.capitalUsd + state.closedPnlUsd;
+  const sizeUsd = strategy.positionSizeUsd(equity, pool.tvl, cfg);
+  if (sizeUsd < 10) { log(`ukuran posisi $${sizeUsd.toFixed(2)} terlalu kecil, lewati`); return; }
+  const price = poolPrice(pool);
+  if (!price) { log(`harga ${pool.name} tidak tersedia, lewati`); return; }
+  const binStep = Number(pool.pool_config.bin_step);
+  const binsBelow = strategy.binsBelowFor(binStep, cfg.rangeDownPct);
+  const pos = {
+    pool: pool.address,
+    name: pool.name,
+    mintX: pool.token_x.address,
+    binStep,
+    binsBelow,
+    entryPrice: price,
+    rangeLow: price * strategy.binPriceFactor(binStep, -binsBelow),
+    rangeHigh: price * strategy.binPriceFactor(binStep, cfg.upperBufferBins),
+    modalUsd: sizeUsd,
+    feeAccruedUsd: 0,
+    compoundedFeeUsd: 0,
+    reshapeCount: 0,
+    lastReshapeBinOffset: 0,
+    oorAboveSinceMs: null,
+    openedAtMs: Date.now(),
+    lastCheckMs: Date.now(),
+    mode: cfg.liveTrading ? 'live' : 'paper',
+    positionPubKey: null,
+  };
+  if (live) {
+    const solUsd = await clients.solUsdPrice();
+    const opened = await live.open(pool.address, sizeUsd / solUsd, binsBelow, cfg.upperBufferBins);
+    pos.positionPubKey = opened.positionPubKey;
+    pos.solAmount = sizeUsd / solUsd;
+  }
+  state.position = pos;
+  saveState(cfg, state);
+  const msg = `${cfg.liveTrading ? '[LIVE]' : '[DRY RUN]'} Buka posisi N5 ${pool.name}: $${sizeUsd.toFixed(2)}, range -${cfg.rangeDownPct}%..+${cfg.upperBufferBins} bin, reshape tiap -${cfg.reshapeBins} bin, TP +${cfg.tpPnlPct}%, emergency -${cfg.emergencyDropPct}%, maks ${cfg.maxHoldHours}j`;
+  log(msg);
+  await notify(cfg, msg);
+}
+
+async function closePosition(cfg, state, reason, price, live) {
+  const pos = state.position;
+  const { pnlUsd, pnlPct } = strategy.estimatePnl(pos, price);
+  if (live && pos.positionPubKey) {
+    await live.close(pos.pool, pos.positionPubKey, pos.mintX);
+  }
+  const record = {
+    name: pos.name, pool: pos.pool, mode: pos.mode,
+    openedAt: new Date(pos.openedAtMs).toISOString(),
+    closedAt: new Date().toISOString(),
+    reason, modalUsd: pos.modalUsd, pnlUsd, pnlPct,
+    feeAccruedUsd: pos.feeAccruedUsd, reshapeCount: pos.reshapeCount,
+  };
+  state.history.push(record);
+  state.closedPnlUsd += pnlUsd;
+  state.position = null;
+  saveState(cfg, state);
+  const msg = `${cfg.liveTrading ? '[LIVE]' : '[DRY RUN]'} Close ${pos.name} (${reason}): PnL estimasi ${pnlUsd >= 0 ? '+' : ''}$${pnlUsd.toFixed(2)} (${pnlPct.toFixed(2)}%), reshape ${pos.reshapeCount}x`;
+  log(msg);
+  await notify(cfg, msg);
+}
+
+async function managePosition(cfg, state, live) {
+  const pos = state.position;
+  const pool = await clients.fetchPool(pos.pool);
+  const price = poolPrice(pool);
+  if (!price) { log(`harga ${pos.name} tidak tersedia, management dilewati siklus ini`); return; }
+  const now = Date.now();
+  // Akru fee estimasi saat dalam range: pangsa modal/TVL dari fee 30m pool.
+  if (price >= pos.rangeLow && price <= pos.rangeHigh) {
+    const fees30m = Number(pool.fees?.['30m']) || 0;
+    const share = pos.modalUsd / Math.max(Number(pool.tvl) || 1, 1);
+    pos.feeAccruedUsd += share * fees30m * ((now - pos.lastCheckMs) / (30 * 60_000));
+  }
+  pos.lastCheckMs = now;
+  pos.oorAboveSinceMs = price > pos.rangeHigh ? (pos.oorAboveSinceMs || now) : null;
+  const decision = strategy.manageDecision(pos, { price }, cfg, now);
+  const { pnlPct } = strategy.estimatePnl(pos, price);
+  log(`posisi ${pos.name}: harga ${price} (${((price / pos.entryPrice - 1) * 100).toFixed(2)}% dari entry), PnL est ${pnlPct.toFixed(2)}%, fee $${pos.feeAccruedUsd.toFixed(2)}, reshape ${pos.reshapeCount}x -> ${decision.action} (${decision.reason})`);
+  if (decision.action === 'close') {
+    await closePosition(cfg, state, decision.reason, price, live);
+    return;
+  }
+  if (decision.action === 'reshape') {
+    // Compound fee ke modal, geser range mengikuti harga turun. Tanpa batas jumlah reshape.
+    // Live: tutup posisi lama lalu buka baru di range bergeser (fee ikut ter-compound
+    // karena hasil close kembali ke wallet sebelum open ulang).
+    pos.compoundedFeeUsd += pos.feeAccruedUsd;
+    pos.modalUsd += pos.feeAccruedUsd;
+    pos.feeAccruedUsd = 0;
+    pos.reshapeCount += 1;
+    pos.lastReshapeBinOffset = decision.binOffset;
+    pos.rangeLow = price * strategy.binPriceFactor(pos.binStep, -pos.binsBelow);
+    pos.rangeHigh = price * strategy.binPriceFactor(pos.binStep, cfg.upperBufferBins);
+    if (live && pos.positionPubKey) {
+      await live.close(pos.pool, pos.positionPubKey, pos.mintX);
+      const solUsd = await clients.solUsdPrice();
+      const opened = await live.open(pos.pool, pos.modalUsd / solUsd, pos.binsBelow, cfg.upperBufferBins);
+      pos.positionPubKey = opened.positionPubKey;
+      pos.solAmount = pos.modalUsd / solUsd;
+    }
+    log(`reshape #${pos.reshapeCount} ${pos.name}: range digeser, modal sekarang $${pos.modalUsd.toFixed(2)}`);
+    await notify(cfg, `${cfg.liveTrading ? '[LIVE]' : '[DRY RUN]'} Reshape #${pos.reshapeCount} ${pos.name}, fee di-compound, modal $${pos.modalUsd.toFixed(2)}`);
+  }
+  saveState(cfg, state);
+}
+
+async function cycle(baseCfg, live) {
+  // Ambang Fee/TVL dibaca ulang di awal tiap siklus: pilihan dashboard yang
+  // tersimpan di DATA_DIR mengoverride env dan berlaku mulai siklus ini,
+  // tanpa restart. Posisi terbuka tidak diubah oleh perubahan ambang.
+  const cfg = effectiveConfig(baseCfg);
+  const state = loadState(cfg);
+  const base = { at: new Date().toISOString(), feeTvl30mPct: cfg.feeTvl30mPct, feeTvlSource: cfg.feeTvlSource };
+  if (state.position) {
+    await managePosition(cfg, state, live);
+    return { ...base, action: 'manage', detail: `management ${state.position?.name || 'posisi'}` };
+  }
+  if (cfg.killSwitch || killSwitchFile(cfg)) {
+    log('kill switch aktif, tidak membuka posisi baru');
+    return { ...base, action: 'skip', detail: 'kill switch aktif' };
+  }
+  const dp = dayPnlUsd(state);
+  if (dp <= -cfg.dailyLossLimitUsd) {
+    log(`batas rugi harian tercapai (PnL hari ini $${dp.toFixed(2)}), tidak membuka posisi baru`);
+    return { ...base, action: 'skip', detail: 'batas rugi harian tercapai' };
+  }
+  const pool = await screen(cfg);
+  if (!pool) {
+    log('tidak ada pool lolos semua filter N5 siklus ini');
+    return { ...base, action: 'screen', detail: 'tidak ada pool lolos semua filter' };
+  }
+  await openPosition(cfg, state, pool, live);
+  return { ...base, action: 'open', detail: `buka ${pool.name}` };
+}
+
+function escapeHtml(v) {
+  return String(v ?? '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+function fmtPct(v) { return String(v).replace('.', ',') + '%'; }
+
+function dashboardStatus(cfg, runtime = {}) {
+  const state = loadState(cfg);
+  const { feeTvl30mPct, source } = resolveFeeTvl(cfg);
+  return {
+    mode: cfg.liveTrading ? 'LIVE' : 'DRY RUN (paper)',
+    capitalUsd: cfg.capitalUsd,
+    feeTvl30mPct,
+    feeTvlSource: source,
+    feeTvlPresets: FEE_TVL_PRESETS,
+    feeTvlChangeEnabled: Boolean(cfg.dashboardPassword),
+    equityUsd: cfg.capitalUsd + state.closedPnlUsd,
+    closedPnlUsd: state.closedPnlUsd,
+    closedCount: state.history.length,
+    position: state.position,
+    lastCycle: runtime.lastCycle || null,
+    history: state.history.slice(-20).reverse(),
+  };
+}
+
+function dashboardHtml(cfg, runtime, csrfToken, notice = '') {
+  const st = dashboardStatus(cfg, runtime);
+  const pos = st.position;
+  const buttons = FEE_TVL_PRESETS.map((preset) => {
+    const active = preset === st.feeTvl30mPct;
+    const disabled = !st.feeTvlChangeEnabled;
+    return `<form method="post" action="/settings/fee-tvl" style="display:inline">
+      <input type="hidden" name="csrf" value="${csrfToken}">
+      <button type="submit" name="feeTvl30mPct" value="${preset}" ${disabled ? 'disabled' : ''}
+        style="padding:8px 14px;margin-right:8px;${active ? 'font-weight:bold;border:2px solid #111' : ''}">${fmtPct(preset)}${active ? ' (aktif)' : ''}</button>
+    </form>`;
+  }).join('');
+  const last = st.lastCycle
+    ? `${escapeHtml(st.lastCycle.at)} — ${escapeHtml(st.lastCycle.action)}: ${escapeHtml(st.lastCycle.detail)} (Fee/TVL ${fmtPct(st.lastCycle.feeTvl30mPct)})`
+    : 'belum ada siklus selesai sejak bot start';
+  return `<!doctype html>
+<html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DLMM Meteora N5</title></head>
+<body style="font-family:system-ui,sans-serif;max-width:760px;margin:24px auto;padding:0 16px;line-height:1.5">
+<h1>DLMM Meteora N5</h1>
+${notice ? `<p style="background:#e8f5e9;padding:10px">${escapeHtml(notice)}</p>` : ''}
+<ul>
+  <li>Mode: <strong>${escapeHtml(st.mode)}</strong></li>
+  <li>Modal: <strong>$${st.capitalUsd}</strong> · Ekuitas: $${st.equityUsd.toFixed(2)} · PnL sudah close: $${st.closedPnlUsd.toFixed(2)} (${st.closedCount} close)</li>
+  <li>Ambang Fee/TVL 30m aktif: <strong>${fmtPct(st.feeTvl30mPct)}</strong> (sumber: ${st.feeTvlSource === 'dashboard' ? 'pilihan dashboard, tersimpan di DATA_DIR' : 'env FEE_TVL_30M_PCT/default'})</li>
+  <li>Posisi: ${pos ? `<strong>${escapeHtml(pos.name)}</strong>, modal $${Number(pos.modalUsd).toFixed(2)}, reshape ${pos.reshapeCount}x, dibuka ${escapeHtml(new Date(pos.openedAtMs).toISOString())}` : 'tidak ada posisi terbuka'}</li>
+  <li>Siklus terakhir: ${last}</li>
+</ul>
+<h2>Ambang Fee/TVL 30m</h2>
+<p>Pilih preset untuk screener dan auto-open. Pilihan tersimpan persisten di
+<code>DATA_DIR/settings.json</code>, mengoverride env setelah dipilih, bertahan
+melewati restart, dan berlaku mulai siklus berikutnya tanpa restart.
+Posisi yang sedang terbuka tidak diubah.</p>
+${buttons}
+${st.feeTvlChangeEnabled ? '' : '<p><strong>Perubahan dinonaktifkan:</strong> isi <code>DASHBOARD_PASSWORD</code> di Railway agar endpoint perubahan tidak terbuka tanpa autentikasi. Setelah password terpasang, dashboard meminta login Basic Auth (user <code>admin</code>) dan tombol preset aktif.</p>'}
+<p>Status JSON: <a href="/api/status">/api/status</a></p>
+</body></html>`;
+}
+
+function isAuthorized(cfg, req) {
+  if (!cfg.dashboardPassword) return true;
+  const auth = req.headers.authorization || '';
+  if (!auth.startsWith('Basic ')) return false;
+  const given = Buffer.from(auth.slice(6), 'base64');
+  const expected = Buffer.from(`admin:${cfg.dashboardPassword}`);
+  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', (chunk) => {
+      data += chunk;
+      if (data.length > 8192) { reject(new Error('body terlalu besar')); req.destroy(); }
+    });
+    req.on('end', () => resolve(data));
+    req.on('error', reject);
+  });
+}
+
+function createDashboardServer(cfg, runtime = {}, options = {}) {
+  const csrfToken = options.csrfToken || crypto.randomBytes(24).toString('hex');
+  return http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url, 'http://localhost');
+      if (!isAuthorized(cfg, req)) {
+        res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="dlmm-n5"' });
+        return res.end('unauthorized');
+      }
+      if (req.method === 'GET' && url.pathname === '/') {
+        const notice = url.searchParams.get('saved')
+          ? `Ambang Fee/TVL 30m disimpan: ${fmtPct(url.searchParams.get('saved'))}. Berlaku mulai siklus berikutnya.`
+          : '';
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        return res.end(dashboardHtml(cfg, runtime, csrfToken, notice));
+      }
+      if (req.method === 'GET' && url.pathname === '/api/status') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify(dashboardStatus(cfg, runtime), null, 2));
+      }
+      if (req.method === 'POST' && url.pathname === '/settings/fee-tvl') {
+        // Perilaku aman: tanpa DASHBOARD_PASSWORD tidak ada endpoint tulis.
+        if (!cfg.dashboardPassword) {
+          res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+          return res.end('Perubahan ambang dinonaktifkan: isi DASHBOARD_PASSWORD terlebih dahulu.');
+        }
+        const raw = await readBody(req);
+        const params = (req.headers['content-type'] || '').includes('application/json')
+          ? JSON.parse(raw || '{}')
+          : Object.fromEntries(new URLSearchParams(raw));
+        if (params.csrf !== csrfToken) {
+          res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+          return res.end('token CSRF tidak valid');
+        }
+        const preset = normalizeFeeTvlPreset(params.feeTvl30mPct);
+        if (preset == null) {
+          res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' });
+          return res.end(`Fee/TVL 30m harus salah satu preset ${FEE_TVL_PRESETS.join('/')}%.`);
+        }
+        saveFeeTvlPreset(cfg, preset);
+        log(`ambang Fee/TVL 30m diubah dari dashboard menjadi ${preset}% (berlaku siklus berikutnya)`);
+        if ((req.headers.accept || '').includes('application/json')) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true, feeTvl30mPct: preset, source: 'dashboard', appliesFrom: 'next-cycle' }));
+        }
+        res.writeHead(303, { location: `/?saved=${preset}` });
+        return res.end();
+      }
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+      return res.end('not found');
+    } catch (e) {
+      res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
+      return res.end(`error: ${e.message}`);
+    }
+  });
+}
+
+function startDashboard(cfg, runtime = {}) {
+  const server = createDashboardServer(cfg, runtime);
+  server.listen(cfg.port, () => log(`dashboard di port ${cfg.port}${cfg.dashboardPassword ? ' (password aktif, perubahan Fee/TVL diizinkan)' : ' (tanpa password: hanya baca, perubahan Fee/TVL dinonaktifkan)'}`));
+  return server;
+}
+
+async function run(cfg) {
+  let live = null;
+  if (cfg.liveTrading) {
+    const { LiveExecutor } = require('./live');
+    live = new LiveExecutor(cfg, log);
+    // Rekonsiliasi restart: bila state bilang ada posisi live, pastikan masih ada on-chain.
+    const state = loadState(cfg);
+    if (state.position?.positionPubKey) {
+      const onChain = await live.findOnChainPositions(state.position.pool);
+      if (!onChain.includes(state.position.positionPubKey)) {
+        log('PERINGATAN: posisi di state tidak ditemukan on-chain. Bot berhenti agar tidak membuka posisi baru di atas posisi yang tidak jelas. Periksa manual, lalu perbaiki/hapus state.json di volume.');
+        await notify(cfg, 'PERINGATAN DLMM N5: posisi state tidak ditemukan on-chain setelah restart, bot berhenti. Periksa manual.');
+        process.exit(1);
+      }
+      log('rekonsiliasi restart: posisi live terkonfirmasi on-chain, lanjut management');
+    }
+  }
+  const active = resolveFeeTvl(cfg);
+  log(`DLMM Meteora N5 mulai: mode=${cfg.liveTrading ? 'LIVE' : 'DRY RUN (paper, tanpa wallet/transaksi)'}, modal $${cfg.capitalUsd}, Fee/TVL 30m >= ${active.feeTvl30mPct}% (sumber ${active.source}), siklus ${cfg.cycleMinutes} menit, data=${cfg.dataDir}`);
+  const runtime = { lastCycle: null };
+  startDashboard(cfg, runtime);
+  const tick = async () => {
+    try { runtime.lastCycle = await cycle(cfg, live); } catch (e) {
+      runtime.lastCycle = { at: new Date().toISOString(), action: 'error', detail: e.message, feeTvl30mPct: resolveFeeTvl(cfg).feeTvl30mPct };
+      log(`error siklus: ${e.message}`);
+      await notify(cfg, `Error bot DLMM N5: ${e.message}`);
+    }
+  };
+  await tick();
+  setInterval(tick, cfg.cycleMinutes * 60_000);
+}
+
+module.exports = { run, cycle, screen, dayPnlUsd, log, createDashboardServer, dashboardStatus };
