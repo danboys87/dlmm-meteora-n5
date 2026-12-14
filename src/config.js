@@ -52,6 +52,7 @@ function loadConfig(env = process.env) {
     maxHoldHours: num(env, 'MAX_HOLD_HOURS', 12),
     oorAboveMinutes: num(env, 'OOR_ABOVE_MINUTES', 60),
     cycleMinutes: num(env, 'CYCLE_MINUTES', 5),
+    manageMinutes: num(env, 'MANAGE_MINUTES', 1),
     // Infrastruktur
     dataDir: env.DATA_DIR || './data',
     port: num(env, 'PORT', 3000),

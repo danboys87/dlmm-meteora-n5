@@ -21,7 +21,7 @@ sendiri oleh pemilik wallet sebagai sealed variable di Railway.
   kembali ke wallet sebelum open ulang).
 - Exit: **TP +20%** PnL, **emergency stop -30%** dari harga entry,
   **maks hold 12 jam**, **out-of-range atas 1 jam** berturut-turut.
-- Siklus screener + management tiap **5 menit**.
+- Screener tiap **5 menit** saat tidak ada posisi; management posisi tiap **1 menit** (screener off selama ada posisi, maks 1 posisi).
 
 ### Filter screener (semua harus lolos, fail-closed)
 
@@ -121,7 +121,7 @@ index.js            entry point
 src/config.js       konfigurasi env + guard live
 src/strategy.js     logika murni N5 (filter, sizing, reshape, exit, PnL)
 src/clients.js      Meteora datapi, RugCheck, pump, harga SOL
-src/bot.js          siklus 5 menit, dashboard, notifikasi Telegram
+src/bot.js          screener 5 menit + management 1 menit, dashboard, notifikasi Telegram
 src/live.js         eksekutor live (DLMM SDK + Jupiter), hanya bila live
 src/state.js        state JSON persisten di DATA_DIR
 src/settings.js     ambang Fee/TVL pilihan dashboard (DATA_DIR/settings.json)

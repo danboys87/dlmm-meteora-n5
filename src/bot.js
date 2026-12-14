@@ -504,7 +504,7 @@ async function run(cfg) {
     }
   }
   const active = resolveFeeTvl(cfg);
-  log(`DLMM Meteora N5 mulai: mode=${cfg.liveTrading ? 'LIVE' : 'DRY RUN (paper, tanpa wallet/transaksi)'}, modal $${cfg.capitalUsd}, Fee/TVL 30m >= ${active.feeTvl30mPct}% (sumber ${active.source}), siklus ${cfg.cycleMinutes} menit, data=${cfg.dataDir}`);
+  log(`DLMM Meteora N5 mulai: mode=${cfg.liveTrading ? 'LIVE' : 'DRY RUN (paper, tanpa wallet/transaksi)'}, modal $${cfg.capitalUsd}, Fee/TVL 30m >= ${active.feeTvl30mPct}% (sumber ${active.source}), screener ${cfg.cycleMinutes} menit, management ${cfg.manageMinutes} menit, data=${cfg.dataDir}`);
   const runtime = { lastCycle: null };
   startDashboard(cfg, runtime);
   const tick = async () => {
@@ -514,8 +514,15 @@ async function run(cfg) {
       await notify(cfg, `Error bot DLMM N5: ${e.message}`);
     }
   };
-  await tick();
-  setInterval(tick, cfg.cycleMinutes * 60_000);
+  // Maks 1 posisi: ada posisi -> management tiap manageMinutes (screener off);
+  // tidak ada posisi -> screener tiap cycleMinutes.
+  const loop = async () => {
+    await tick();
+    let delayMin = cfg.cycleMinutes;
+    try { if (loadState(cfg).position) delayMin = cfg.manageMinutes; } catch { /* pakai siklus screener */ }
+    setTimeout(loop, delayMin * 60_000);
+  };
+  loop();
 }
 
 module.exports = { run, cycle, screen, dayPnlUsd, log, createDashboardServer, dashboardStatus };
