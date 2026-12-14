@@ -51,7 +51,7 @@ test('dengan password: auth wajib, preset tersimpan persisten dan override env',
 
     const auth = { authorization: basic('rahasia') };
     const page = await (await fetch(base + '/', { headers: auth })).text();
-    assert.match(page, /Ambang Fee\/TVL 30m/);
+    assert.match(page, /Fee\/TVL 30m/);
     assert.doesNotMatch(page, /Perubahan dinonaktifkan/);
 
     // Preset tidak valid dan CSRF salah ditolak.

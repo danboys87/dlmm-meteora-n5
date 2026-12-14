@@ -222,40 +222,85 @@ function dashboardStatus(cfg, runtime = {}) {
 function dashboardHtml(cfg, runtime, csrfToken, notice = '') {
   const st = dashboardStatus(cfg, runtime);
   const pos = st.position;
+  const money = (v) => `${v < 0 ? '-' : ''}$${Math.abs(v).toFixed(2)}`;
+  const signed = (v) => `${v >= 0 ? '+' : '-'}${money(Math.abs(v)).replace('-', '')}`;
+  const cls = (v) => (v >= 0 ? 'pos' : 'neg');
   const buttons = FEE_TVL_PRESETS.map((preset) => {
     const active = preset === st.feeTvl30mPct;
     const disabled = !st.feeTvlChangeEnabled;
-    return `<form method="post" action="/settings/fee-tvl" style="display:inline">
+    return `<form method="post" action="/settings/fee-tvl">
       <input type="hidden" name="csrf" value="${csrfToken}">
       <button type="submit" name="feeTvl30mPct" value="${preset}" ${disabled ? 'disabled' : ''}
-        style="padding:8px 14px;margin-right:8px;${active ? 'font-weight:bold;border:2px solid #111' : ''}">${fmtPct(preset)}${active ? ' (aktif)' : ''}</button>
+        class="preset${active ? ' active' : ''}">${fmtPct(preset)}${active ? ' (aktif)' : ''}</button>
     </form>`;
   }).join('');
   const last = st.lastCycle
-    ? `${escapeHtml(st.lastCycle.at)} — ${escapeHtml(st.lastCycle.action)}: ${escapeHtml(st.lastCycle.detail)} (Fee/TVL ${fmtPct(st.lastCycle.feeTvl30mPct)})`
-    : 'belum ada siklus selesai sejak bot start';
+    ? `${escapeHtml(st.lastCycle.detail)} · ${escapeHtml(new Date(st.lastCycle.at).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }))} WIB`
+    : 'menunggu siklus pertama';
+  const wins = st.history.filter((h) => h.pnlUsd > 0).length;
+  const losses = st.history.filter((h) => h.pnlUsd < 0).length;
+  const posCard = pos ? `
+    <div class="card">
+      <div class="row"><strong>${escapeHtml(pos.name)}</strong><span class="badge">OPEN</span></div>
+      <div class="grid">
+        <div><span>Modal</span><strong>${money(Number(pos.modalUsd))}</strong></div>
+        <div><span>Fee terkumpul</span><strong>${money(Number(pos.feeAccruedUsd || 0))}</strong></div>
+        <div><span>Reshape</span><strong>${pos.reshapeCount}x</strong></div>
+        <div><span>Dibuka</span><strong>${escapeHtml(new Date(pos.openedAtMs).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }))} WIB</strong></div>
+      </div>
+    </div>` : '<div class="card empty">Tidak ada posisi terbuka</div>';
+  const hist = st.history.length ? st.history.slice(0, 10).map((h) => `
+    <div class="hrow">
+      <span>${escapeHtml(h.name)} <small>${escapeHtml(h.reason || '')} · reshape ${h.reshapeCount ?? 0}x</small></span>
+      <strong class="${cls(h.pnlUsd)}">${signed(h.pnlUsd)}</strong>
+    </div>`).join('') : '<div class="empty">Belum ada posisi close</div>';
   return `<!doctype html>
 <html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>DLMM Meteora N5</title></head>
-<body style="font-family:system-ui,sans-serif;max-width:760px;margin:24px auto;padding:0 16px;line-height:1.5">
-<h1>DLMM Meteora N5</h1>
-${notice ? `<p style="background:#e8f5e9;padding:10px">${escapeHtml(notice)}</p>` : ''}
-<ul>
-  <li>Mode: <strong>${escapeHtml(st.mode)}</strong></li>
-  <li>Modal: <strong>$${st.capitalUsd}</strong> · Ekuitas: $${st.equityUsd.toFixed(2)} · PnL sudah close: $${st.closedPnlUsd.toFixed(2)} (${st.closedCount} close)</li>
-  <li>Ambang Fee/TVL 30m aktif: <strong>${fmtPct(st.feeTvl30mPct)}</strong> (sumber: ${st.feeTvlSource === 'dashboard' ? 'pilihan dashboard, tersimpan di DATA_DIR' : 'env FEE_TVL_30M_PCT/default'})</li>
-  <li>Posisi: ${pos ? `<strong>${escapeHtml(pos.name)}</strong>, modal $${Number(pos.modalUsd).toFixed(2)}, reshape ${pos.reshapeCount}x, dibuka ${escapeHtml(new Date(pos.openedAtMs).toISOString())}` : 'tidak ada posisi terbuka'}</li>
-  <li>Siklus terakhir: ${last}</li>
-</ul>
-<h2>Ambang Fee/TVL 30m</h2>
-<p>Pilih preset untuk screener dan auto-open. Pilihan tersimpan persisten di
-<code>DATA_DIR/settings.json</code>, mengoverride env setelah dipilih, bertahan
-melewati restart, dan berlaku mulai siklus berikutnya tanpa restart.
-Posisi yang sedang terbuka tidak diubah.</p>
-${buttons}
-${st.feeTvlChangeEnabled ? '' : '<p><strong>Perubahan dinonaktifkan:</strong> isi <code>DASHBOARD_PASSWORD</code> di Railway agar endpoint perubahan tidak terbuka tanpa autentikasi. Setelah password terpasang, dashboard meminta login Basic Auth (user <code>admin</code>) dan tombol preset aktif.</p>'}
-<p>Status JSON: <a href="/api/status">/api/status</a></p>
-</body></html>`;
+<meta http-equiv="refresh" content="60">
+<title>DLMM Meteora N5</title>
+<style>
+  *{box-sizing:border-box} body{margin:0;font-family:system-ui,sans-serif;background:#0f1420;color:#e8ecf4}
+  .wrap{max-width:640px;margin:0 auto;padding:20px 16px 32px}
+  .head{display:flex;align-items:center;gap:10px;margin-bottom:16px}
+  h1{font-size:22px;margin:0}
+  .badge{background:#1d2b45;color:#7db4ff;border-radius:999px;padding:3px 10px;font-size:12px;font-weight:700}
+  .badge.live{background:#3d1d1d;color:#ff8a8a}
+  .card{background:#171f30;border:1px solid #24304a;border-radius:14px;padding:16px;margin-bottom:12px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:14px}
+  .grid span{display:block;color:#8b96ad;font-size:12px;margin-bottom:2px}
+  .grid strong{font-size:17px}
+  .pos{color:#3ddc84}.neg{color:#ff6b6b}
+  .row{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;font-size:17px}
+  .empty{color:#8b96ad;text-align:center}
+  h2{font-size:14px;color:#8b96ad;margin:18px 0 8px;text-transform:uppercase;letter-spacing:.06em}
+  .presets{display:flex;gap:8px}.presets form{flex:1}
+  .preset{width:100%;padding:10px;border-radius:10px;border:1px solid #2c3a57;background:#171f30;color:#e8ecf4;font-size:15px;cursor:pointer}
+  .preset.active{border-color:#3ddc84;color:#3ddc84;font-weight:700}
+  .preset:disabled{opacity:.45;cursor:not-allowed}
+  .note{color:#8b96ad;font-size:13px;margin-top:8px}
+  .notice{background:#14301f;border:1px solid #1f5136;color:#7fe6a8;border-radius:10px;padding:10px 14px;margin-bottom:12px}
+  .hrow{display:flex;justify-content:space-between;gap:12px;padding:9px 2px;border-bottom:1px solid #22304c}
+  .hrow:last-child{border-bottom:0}.hrow small{color:#8b96ad}
+  .foot{color:#66738c;font-size:12px;margin-top:16px}
+  .foot a{color:#7db4ff}
+</style></head>
+<body><div class="wrap">
+  <div class="head"><h1>DLMM Meteora N5</h1><span class="badge${cfg.liveTrading ? ' live' : ''}">${cfg.liveTrading ? 'LIVE' : 'DRY RUN'}</span></div>
+  ${notice ? `<div class="notice">${escapeHtml(notice)}</div>` : ''}
+  <div class="card"><div class="grid">
+    <div><span>Ekuitas</span><strong>${money(st.equityUsd)}</strong></div>
+    <div><span>PnL close</span><strong class="${cls(st.closedPnlUsd)}">${signed(st.closedPnlUsd)}</strong></div>
+    <div><span>Close</span><strong>${st.closedCount}</strong></div>
+    <div><span>Menang/Kalah</span><strong>${wins}/${losses}</strong></div>
+  </div></div>
+  ${posCard}
+  <h2>Fee/TVL 30m</h2>
+  <div class="presets">${buttons}</div>
+  ${st.feeTvlChangeEnabled ? '' : '<div class="note">Perubahan dinonaktifkan — isi DASHBOARD_PASSWORD untuk mengaktifkan tombol.</div>'}
+  <h2>Riwayat close</h2>
+  <div class="card">${hist}</div>
+  <div class="foot">Siklus terakhir: ${last} · <a href="/api/status">JSON</a></div>
+</div></body></html>`;
 }
 
 function isAuthorized(cfg, req) {
