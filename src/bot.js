@@ -31,22 +31,35 @@ function poolPrice(pool) {
 
 async function screen(cfg) {
   const universe = await clients.fetchUniverse(cfg);
-  const basic = universe
+  const scored = universe
     .map((p) => ({ pool: p, reasons: strategy.basicFilterReasons(p, cfg) }))
-    .filter((r) => r.reasons.length === 0)
     .sort((a, b) => (strategy.feeTvl30m(b.pool) || 0) - (strategy.feeTvl30m(a.pool) || 0));
+  const basic = scored.filter((r) => r.reasons.length === 0);
   log(`screener: ${universe.length} pool dicek, ${basic.length} lolos filter dasar (Fee/TVL 30m >= ${cfg.feeTvl30mPct}%)`);
+  // Ringkasan untuk tab Screener dashboard: 15 pool teratas menurut Fee/TVL.
+  const candidates = scored.slice(0, 15).map(({ pool, reasons }) => ({
+    name: pool.name,
+    feeTvl30mPct: strategy.feeTvl30m(pool),
+    tvlUsd: Number(pool.tvl) || null,
+    binStep: Number(pool.pool_config?.bin_step) || null,
+    status: reasons.length ? reasons[0] : 'lolos filter dasar',
+  }));
+  const mark = (pool, status) => {
+    const c = candidates.find((x) => x.name === pool.name);
+    if (c) c.status = status;
+  };
   for (const { pool } of basic.slice(0, 20)) {
     const { pump1h, pump24h } = await clients.pumpChanges(pool.address);
     const pr = strategy.pumpReasons(pump1h, pump24h, cfg);
-    if (pr.length) { log(`  skip ${pool.name}: ${pr.join('; ')}`); continue; }
+    if (pr.length) { log(`  skip ${pool.name}: ${pr.join('; ')}`); mark(pool, pr[0]); continue; }
     const report = await clients.fetchRugCheck(pool.token_x.address);
     const rr = strategy.rugcheckReasons(report, cfg);
-    if (rr.length) { log(`  skip ${pool.name}: ${rr.join('; ')}`); continue; }
+    if (rr.length) { log(`  skip ${pool.name}: ${rr.join('; ')}`); mark(pool, rr[0]); continue; }
     log(`  PASS ${pool.name} fee/TVL30m=${strategy.feeTvl30m(pool).toFixed(2)}% TVL=$${Number(pool.tvl).toFixed(0)}`);
-    return pool;
+    mark(pool, 'PASS — dibuka');
+    return { pool, candidates, checked: universe.length, basicPass: basic.length };
   }
-  return null;
+  return { pool: null, candidates, checked: universe.length, basicPass: basic.length };
 }
 
 function dayPnlUsd(state, nowMs = Date.now()) {
@@ -184,13 +197,14 @@ async function cycle(baseCfg, live) {
     log(`batas rugi harian tercapai (PnL hari ini $${dp.toFixed(2)}), tidak membuka posisi baru`);
     return { ...base, action: 'skip', detail: 'batas rugi harian tercapai' };
   }
-  const pool = await screen(cfg);
+  const { pool, candidates, checked, basicPass } = await screen(cfg);
+  const screener = { at: base.at, checked, basicPass, candidates };
   if (!pool) {
     log('tidak ada pool lolos semua filter N5 siklus ini');
-    return { ...base, action: 'screen', detail: 'tidak ada pool lolos semua filter' };
+    return { ...base, action: 'screen', detail: 'tidak ada pool lolos semua filter', screener };
   }
   await openPosition(cfg, state, pool, live);
-  return { ...base, action: 'open', detail: `buka ${pool.name}` };
+  return { ...base, action: 'open', detail: `buka ${pool.name}`, screener };
 }
 
 function escapeHtml(v) {
@@ -215,7 +229,8 @@ function dashboardStatus(cfg, runtime = {}) {
     closedCount: state.history.length,
     position: state.position,
     lastCycle: runtime.lastCycle || null,
-    history: state.history.slice(-20).reverse(),
+    screener: runtime.lastCycle?.screener || runtime.screener || null,
+    history: state.history.slice(-100).reverse(),
   };
 }
 
@@ -254,6 +269,33 @@ function dashboardHtml(cfg, runtime, csrfToken, notice = '') {
       <span>${escapeHtml(h.name)} <small>${escapeHtml(h.reason || '')} · reshape ${h.reshapeCount ?? 0}x</small></span>
       <strong class="${cls(h.pnlUsd)}">${signed(h.pnlUsd)}</strong>
     </div>`).join('') : '<div class="empty">Belum ada posisi close</div>';
+  const scr = st.screener;
+  const scrRows = scr?.candidates?.length ? scr.candidates.map((c) => `
+    <div class="hrow"><span>${escapeHtml(c.name)} <small>${escapeHtml(c.status)}</small></span>
+    <strong>${c.feeTvl30mPct != null ? fmtPct(Number(c.feeTvl30mPct).toFixed(2)) : '-'}</strong></div>`).join('')
+    : '<div class="empty">Belum ada hasil screener</div>';
+  const scrMeta = scr ? `${scr.checked} pool dicek · ${scr.basicPass} lolos filter dasar` : '';
+  // Kalender PnL bulan berjalan (WIB) dari riwayat close.
+  const nowWib = new Date(Date.now() + 7 * 3600_000);
+  const y = nowWib.getUTCFullYear(), m = nowWib.getUTCMonth();
+  const daysInMonth = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+  const firstDow = (new Date(Date.UTC(y, m, 1)).getUTCDay() + 6) % 7;
+  const byDay = {};
+  for (const h of st.history) {
+    if (!h.closedAt) continue;
+    const d = new Date(new Date(h.closedAt).getTime() + 7 * 3600_000);
+    if (d.getUTCFullYear() === y && d.getUTCMonth() === m) {
+      byDay[d.getUTCDate()] = (byDay[d.getUTCDate()] || 0) + (h.pnlUsd || 0);
+    }
+  }
+  const monthName = nowWib.toLocaleString('id-ID', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+  const calCells = Array.from({ length: firstDow }, () => '<div class="cell blank"></div>').join('')
+    + Array.from({ length: daysInMonth }, (_, i) => {
+      const d = i + 1, v = byDay[d];
+      const k = v == null ? '' : (v >= 0 ? ' win' : ' lose');
+      return `<div class="cell${k}"><span>${d}</span>${v == null ? '' : `<strong>${signed(v)}</strong>`}</div>`;
+    }).join('');
+  const monthPnl = Object.values(byDay).reduce((a, b) => a + b, 0);
   return `<!doctype html>
 <html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="refresh" content="60">
@@ -283,10 +325,30 @@ function dashboardHtml(cfg, runtime, csrfToken, notice = '') {
   .hrow:last-child{border-bottom:0}.hrow small{color:#8b96ad}
   .foot{color:#66738c;font-size:12px;margin-top:16px}
   .foot a{color:#7db4ff}
+  .tabs{display:flex;gap:6px;margin-bottom:14px;overflow-x:auto}
+  .tab{flex:1;white-space:nowrap;padding:9px 6px;border-radius:10px;border:1px solid #2c3a57;background:#131b2c;color:#8b96ad;font-size:13px;font-weight:600;cursor:pointer}
+  .tab.active{background:#1d2b45;color:#fff;border-color:#35507e}
+  .panel{display:none}.panel.active{display:block}
+  .cal{display:grid;grid-template-columns:repeat(7,1fr);gap:5px}
+  .cell{background:#131b2c;border:1px solid #22304c;border-radius:8px;min-height:52px;padding:5px;font-size:11px;color:#8b96ad}
+  .cell strong{display:block;font-size:11px;margin-top:3px}
+  .cell.win{border-color:#1f5136}.cell.win strong{color:#3ddc84}
+  .cell.lose{border-color:#5c2626}.cell.lose strong{color:#ff6b6b}
+  .cell.blank{background:transparent;border:0}
+  .dow{display:grid;grid-template-columns:repeat(7,1fr);gap:5px;color:#66738c;font-size:11px;text-align:center;margin-bottom:5px}
+  .rules{margin:0;padding-left:18px;line-height:1.9}
 </style></head>
 <body><div class="wrap">
   <div class="head"><h1>DLMM Meteora N5</h1><span class="badge${cfg.liveTrading ? ' live' : ''}">${cfg.liveTrading ? 'LIVE' : 'DRY RUN'}</span></div>
   ${notice ? `<div class="notice">${escapeHtml(notice)}</div>` : ''}
+  <div class="tabs">
+    <button class="tab active" data-tab="dashboard">Dashboard</button>
+    <button class="tab" data-tab="screener">Screener</button>
+    <button class="tab" data-tab="posisi">Posisi</button>
+    <button class="tab" data-tab="kalender">Kalender PnL</button>
+    <button class="tab" data-tab="strategi">Strategi</button>
+  </div>
+  <section class="panel active" id="tab-dashboard">
   <div class="card"><div class="grid">
     <div><span>Ekuitas</span><strong>${money(st.equityUsd)}</strong></div>
     <div><span>PnL close</span><strong class="${cls(st.closedPnlUsd)}">${signed(st.closedPnlUsd)}</strong></div>
@@ -299,8 +361,40 @@ function dashboardHtml(cfg, runtime, csrfToken, notice = '') {
   ${st.feeTvlChangeEnabled ? '' : '<div class="note">Perubahan dinonaktifkan — isi DASHBOARD_PASSWORD untuk mengaktifkan tombol.</div>'}
   <h2>Riwayat close</h2>
   <div class="card">${hist}</div>
+  </section>
+  <section class="panel" id="tab-screener">
+    <div class="note" style="margin:0 0 8px">${scrMeta}</div>
+    <div class="card">${scrRows}</div>
+  </section>
+  <section class="panel" id="tab-posisi">
+    ${posCard}
+    <h2>Riwayat close</h2>
+    <div class="card">${hist}</div>
+  </section>
+  <section class="panel" id="tab-kalender">
+    <div class="row"><strong>${monthName}</strong><strong class="${cls(monthPnl)}">${signed(monthPnl)}</strong></div>
+    <div class="dow"><span>Sen</span><span>Sel</span><span>Rab</span><span>Kam</span><span>Jum</span><span>Sab</span><span>Min</span></div>
+    <div class="cal">${calCells}</div>
+  </section>
+  <section class="panel" id="tab-strategi">
+    <div class="card"><ul class="rules">
+      <li>Modal $${st.capitalUsd} · 1 posisi · 50% Spot + 50% Bid-Ask ke -50%</li>
+      <li>Fee/TVL 30m ≥ ${fmtPct(st.feeTvl30mPct)} · TVL ≥ $10rb · bin step 100–400</li>
+      <li>Reshape tiap turun 5 bin + compound fee</li>
+      <li>TP +20% · emergency -30% · maks hold 12 jam</li>
+      <li>Out-of-range atas 1 jam → close</li>
+    </ul></div>
+  </section>
   <div class="foot">Siklus terakhir: ${last} · <a href="/api/status">JSON</a></div>
-</div></body></html>`;
+</div>
+<script>
+  const tabs=document.querySelectorAll('.tab');
+  function show(id){tabs.forEach(t=>t.classList.toggle('active',t.dataset.tab===id));
+    document.querySelectorAll('.panel').forEach(p=>p.classList.toggle('active',p.id==='tab-'+id));}
+  tabs.forEach(t=>t.onclick=()=>{location.hash=t.dataset.tab;show(t.dataset.tab);});
+  if(location.hash)show(location.hash.slice(1));
+</script>
+</body></html>`;
 }
 
 function isAuthorized(cfg, req) {
