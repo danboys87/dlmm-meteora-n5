@@ -168,7 +168,7 @@ async function closePosition(cfg, state, reason, price, live) {
     openedAt: new Date(pos.openedAtMs).toISOString(),
     closedAt: new Date().toISOString(),
     reason, modalUsd: pos.modalUsd, pnlUsd, pnlPct,
-    feeAccruedUsd: pos.feeAccruedUsd, reshapeCount: pos.reshapeCount,
+    feeAccruedUsd: (pos.compoundedFeeUsd || 0) + (pos.feeAccruedUsd || 0), reshapeCount: pos.reshapeCount,
   };
   state.history.push(record);
   state.closedPnlUsd += pnlUsd;
@@ -209,7 +209,7 @@ async function managePosition(cfg, state, live) {
   pos.lastPrice = price;
   pos.lastPnlUsd = pnlUsd;
   pos.lastPnlPct = pnlPct;
-  log(`posisi ${pos.name}: harga ${price} (${((price / pos.entryPrice - 1) * 100).toFixed(2)}% dari entry), PnL est ${pnlPct.toFixed(2)}%, fee $${pos.feeAccruedUsd.toFixed(2)}, reshape ${pos.reshapeCount}x -> ${decision.action} (${decision.reason})`);
+  log(`posisi ${pos.name}: harga ${price} (${((price / pos.entryPrice - 1) * 100).toFixed(2)}% dari entry), PnL est ${pnlPct.toFixed(2)}%, fee $${((pos.compoundedFeeUsd || 0) + pos.feeAccruedUsd).toFixed(2)}, reshape ${pos.reshapeCount}x -> ${decision.action} (${decision.reason})`);
   if (decision.action === 'close') {
     await closePosition(cfg, state, decision.reason, price, live);
     return;
@@ -322,7 +322,7 @@ function dashboardHtml(cfg, runtime, csrfToken, notice = '', monthParam = '') {
       <div class="row"><strong>${escapeHtml(pos.name)}</strong><span class="badge">OPEN</span></div>
       <div class="grid">
         <div><span>Modal</span><strong>${money(Number(pos.modalUsd))}</strong></div>
-        <div><span>Fee terkumpul</span><strong>${money(Number(pos.feeAccruedUsd || 0))}</strong></div>
+        <div><span>Fee terkumpul</span><strong>${money(Number(pos.compoundedFeeUsd || 0) + Number(pos.feeAccruedUsd || 0))}</strong></div>
         <div><span>Reshape</span><strong>${pos.reshapeCount}x</strong></div>
         <div><span>Dibuka</span><strong>${escapeHtml(new Date(pos.openedAtMs).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }))} WIB</strong></div>
         <div><span>PnL floating</span><strong class="${cls(Number(pos.lastPnlUsd || 0))}">${signed(Number(pos.lastPnlUsd || 0))} (${Number(pos.lastPnlPct || 0) >= 0 ? '+' : ''}${Number(pos.lastPnlPct || 0).toFixed(2).replace('.', ',')}%)</strong></div>

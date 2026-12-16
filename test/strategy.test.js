@@ -131,3 +131,9 @@ test('PnL estimasi: fee dikurangi IL', () => {
   assert.ok(pnlUsd < 10 && pnlUsd > -20);
   assert.equal(s.estimatePnl(pos({ feeAccruedUsd: 10 }), 110).pnlUsd, 10);
 });
+
+test('PnL memasukkan fee ter-compound dari reshape', () => {
+  const pos = { entryPrice: 1, rangeLow: 0.5, modalUsd: 105, feeAccruedUsd: 1, compoundedFeeUsd: 5 };
+  const { pnlUsd } = s.estimatePnl(pos, 1);
+  assert.equal(pnlUsd, 6);
+});

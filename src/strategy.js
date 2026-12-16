@@ -125,7 +125,8 @@ function estimateIlUsd(pos, price) {
 }
 function estimatePnl(pos, price) {
   const il = estimateIlUsd(pos, price);
-  const pnlUsd = (pos.feeAccruedUsd || 0) - il;
+  // Fee total = yang sudah di-compound saat reshape + fee segmen berjalan.
+  const pnlUsd = (pos.compoundedFeeUsd || 0) + (pos.feeAccruedUsd || 0) - il;
   return { pnlUsd, pnlPct: pos.modalUsd > 0 ? (pnlUsd / pos.modalUsd) * 100 : 0, ilUsd: il };
 }
 
