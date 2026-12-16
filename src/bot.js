@@ -29,7 +29,31 @@ function poolPrice(pool) {
   return p > 0 ? p : null;
 }
 
-async function screen(cfg) {
+// Cooldown emergency: pair/pool yang baru kena emergency stop tidak dibuka
+// lagi selama cfg.emergencyCooldownHours (default 48 jam = 2x24 jam), dihitung
+// dari riwayat close. Cocok berdasarkan alamat pool ATAU nama pair, supaya
+// pool lain dengan pair sama ikut terblokir.
+function emergencyCooldowns(cfg, state, nowMs = Date.now()) {
+  const hours = Number(cfg.emergencyCooldownHours ?? 48);
+  if (!(hours > 0)) return [];
+  const until = new Map();
+  for (const h of state?.history || []) {
+    if (!/emergency/i.test(h.reason || '') || !h.closedAt) continue;
+    const end = new Date(h.closedAt).getTime() + hours * 3600_000;
+    if (end <= nowMs) continue;
+    const key = h.pool || h.name;
+    if (!until.has(key) || until.get(key).untilMs < end) {
+      until.set(key, { name: h.name, pool: h.pool || null, untilMs: end });
+    }
+  }
+  return [...until.values()].sort((a, b) => b.untilMs - a.untilMs);
+}
+function cooldownFor(pool, cooldowns) {
+  return cooldowns.find((c) => (c.pool && c.pool === pool.address) || c.name === pool.name) || null;
+}
+
+async function screen(cfg, state) {
+  const cooldowns = emergencyCooldowns(cfg, state);
   const universe = await clients.fetchUniverse(cfg);
   const scored = universe
     .map((p) => ({ pool: p, reasons: strategy.basicFilterReasons(p, cfg) }))
@@ -37,18 +61,28 @@ async function screen(cfg) {
   const basic = scored.filter((r) => r.reasons.length === 0);
   log(`screener: ${universe.length} pool dicek, ${basic.length} lolos filter dasar (Fee/TVL 30m >= ${cfg.feeTvl30mPct}%)`);
   // Ringkasan untuk tab Screener dashboard: 15 pool teratas menurut Fee/TVL.
-  const candidates = scored.slice(0, 15).map(({ pool, reasons }) => ({
-    name: pool.name,
-    feeTvl30mPct: strategy.feeTvl30m(pool),
-    tvlUsd: Number(pool.tvl) || null,
-    binStep: Number(pool.pool_config?.bin_step) || null,
-    status: reasons.length ? reasons[0] : 'lolos filter dasar',
-  }));
+  const candidates = scored.slice(0, 15).map(({ pool, reasons }) => {
+    const cd = cooldownFor(pool, cooldowns);
+    return {
+      name: pool.name,
+      feeTvl30mPct: strategy.feeTvl30m(pool),
+      tvlUsd: Number(pool.tvl) || null,
+      binStep: Number(pool.pool_config?.bin_step) || null,
+      status: cd
+        ? `cooldown emergency sampai ${new Date(cd.untilMs).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })} WIB`
+        : (reasons.length ? reasons[0] : 'lolos filter dasar'),
+    };
+  });
   const mark = (pool, status) => {
     const c = candidates.find((x) => x.name === pool.name);
     if (c) c.status = status;
   };
   for (const { pool } of basic.slice(0, 20)) {
+    const cd = cooldownFor(pool, cooldowns);
+    if (cd) {
+      log(`  skip ${pool.name}: cooldown emergency sampai ${new Date(cd.untilMs).toISOString()}`);
+      continue;
+    }
     const { pump1h, pump24h } = await clients.pumpChanges(pool.address);
     const pr = strategy.pumpReasons(pump1h, pump24h, cfg);
     if (pr.length) { log(`  skip ${pool.name}: ${pr.join('; ')}`); mark(pool, pr[0]); continue; }
@@ -197,7 +231,7 @@ async function cycle(baseCfg, live) {
     log(`batas rugi harian tercapai (PnL hari ini $${dp.toFixed(2)}), tidak membuka posisi baru`);
     return { ...base, action: 'skip', detail: 'batas rugi harian tercapai' };
   }
-  const { pool, candidates, checked, basicPass } = await screen(cfg);
+  const { pool, candidates, checked, basicPass } = await screen(cfg, state);
   const screener = { at: base.at, checked, basicPass, candidates };
   if (!pool) {
     log('tidak ada pool lolos semua filter N5 siklus ini');
@@ -231,6 +265,8 @@ function dashboardStatus(cfg, runtime = {}) {
     lastCycle: runtime.lastCycle || null,
     screener: runtime.lastCycle?.screener || runtime.screener || null,
     history: [...state.history].reverse(),
+    emergencyCooldowns: emergencyCooldowns(cfg, state).map((c) => ({ name: c.name, pool: c.pool, until: new Date(c.untilMs).toISOString() })),
+    emergencyCooldownHours: cfg.emergencyCooldownHours ?? 48,
   };
 }
 
@@ -388,6 +424,7 @@ function dashboardHtml(cfg, runtime, csrfToken, notice = '', monthParam = '') {
       <li>Reshape tiap turun 5 bin + compound fee</li>
       <li>TP +20% · emergency -30% · maks hold 12 jam</li>
       <li>Out-of-range atas 1 jam → close</li>
+      <li>Pair kena emergency → cooldown ${cfg.emergencyCooldownHours ?? 48} jam, tidak dibuka lagi</li>
     </ul></div>
   </section>
   <div class="foot">Siklus terakhir: ${last} · <a href="/api/status">JSON</a></div>
@@ -525,4 +562,4 @@ async function run(cfg) {
   loop();
 }
 
-module.exports = { run, cycle, screen, dayPnlUsd, log, createDashboardServer, dashboardStatus };
+module.exports = { run, cycle, screen, dayPnlUsd, log, createDashboardServer, dashboardStatus, emergencyCooldowns, cooldownFor };

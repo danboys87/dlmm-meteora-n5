@@ -51,6 +51,8 @@ function loadConfig(env = process.env) {
     emergencyDropPct: num(env, 'EMERGENCY_DROP_PCT', 30),
     maxHoldHours: num(env, 'MAX_HOLD_HOURS', 12),
     oorAboveMinutes: num(env, 'OOR_ABOVE_MINUTES', 60),
+    // Pair/pool yang kena emergency stop tidak dibuka lagi selama masa ini.
+    emergencyCooldownHours: num(env, 'EMERGENCY_COOLDOWN_HOURS', 48),
     cycleMinutes: num(env, 'CYCLE_MINUTES', 5),
     manageMinutes: num(env, 'MANAGE_MINUTES', 1),
     // Infrastruktur

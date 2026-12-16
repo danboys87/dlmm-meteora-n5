@@ -5,7 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { loadConfig } = require('../src/config');
-const { createDashboardServer } = require('../src/bot');
+const { createDashboardServer, emergencyCooldowns, cooldownFor } = require('../src/bot');
 const { resolveFeeTvl, effectiveConfig, settingsPath } = require('../src/settings');
 
 function tmpCfg(env = {}) {
@@ -87,4 +87,25 @@ test('settings.json rusak/preset tidak valid jatuh kembali ke env', () => {
   assert.deepEqual(resolveFeeTvl(cfg), { feeTvl30mPct: 0.3, source: 'env' });
   fs.writeFileSync(settingsPath(cfg), 'bukan json');
   assert.deepEqual(resolveFeeTvl(cfg), { feeTvl30mPct: 0.3, source: 'env' });
+});
+
+
+test('cooldown emergency 48 jam memblokir pair yang sama', () => {
+  const cfg = tmpCfg();
+  assert.equal(cfg.emergencyCooldownHours, 48);
+  const now = Date.parse('2026-12-16T14:00:00Z');
+  const state = { history: [
+    { name: 'BROK-SOL', pool: 'poolA', reason: 'emergency stop -30%', closedAt: '2026-12-16T10:00:00Z' },
+    { name: 'NOVA-SOL', pool: 'poolB', reason: 'out of range atas >= 60 menit', closedAt: '2026-12-16T11:00:00Z' },
+    { name: 'LAMA-SOL', pool: 'poolC', reason: 'emergency stop -30%', closedAt: '2026-12-13T10:00:00Z' },
+  ] };
+  const cds = emergencyCooldowns(cfg, state, now);
+  assert.equal(cds.length, 1);
+  assert.equal(cds[0].name, 'BROK-SOL');
+  // Pool lain dengan pair sama ikut terblokir; pair lain bebas.
+  assert.ok(cooldownFor({ name: 'BROK-SOL', address: 'poolLain' }, cds));
+  assert.ok(cooldownFor({ name: 'LAIN-SOL', address: 'poolA' }, cds));
+  assert.equal(cooldownFor({ name: 'NOVA-SOL', address: 'poolB' }, cds), null);
+  // Setelah 48 jam lewat, cooldown habis.
+  assert.equal(emergencyCooldowns(cfg, state, now + 49 * 3600_000).length, 0);
 });

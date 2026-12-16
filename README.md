@@ -21,6 +21,10 @@ sendiri oleh pemilik wallet sebagai sealed variable di Railway.
   kembali ke wallet sebelum open ulang).
 - Exit: **TP +20%** PnL, **emergency stop -30%** dari harga entry,
   **maks hold 12 jam**, **out-of-range atas 1 jam** berturut-turut.
+- **Cooldown emergency**: pair/pool yang kena emergency stop tidak dibuka
+  lagi selama **48 jam** (2x24 jam, `EMERGENCY_COOLDOWN_HOURS`), dihitung
+  dari riwayat close; pool lain dengan pair sama ikut terblokir. Screener
+  menandai pool yang sedang cooldown di dashboard.
 - Screener tiap **5 menit** saat tidak ada posisi; management posisi tiap **1 menit** (screener off selama ada posisi, maks 1 posisi).
 
 ### Filter screener (semua harus lolos, fail-closed)
