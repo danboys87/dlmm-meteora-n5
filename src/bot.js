@@ -128,6 +128,9 @@ async function openPosition(cfg, state, pool, live) {
     oorAboveSinceMs: null,
     openedAtMs: Date.now(),
     lastCheckMs: Date.now(),
+    lastPrice: price,
+    lastPnlUsd: 0,
+    lastPnlPct: 0,
     mode: cfg.liveTrading ? 'live' : 'paper',
     positionPubKey: null,
   };
@@ -166,6 +169,17 @@ async function closePosition(cfg, state, reason, price, live) {
   await notify(cfg, msg);
 }
 
+async function manualClose(cfg, live) {
+  const state = loadState(cfg);
+  if (!state.position) return { ok: false, detail: 'tidak ada posisi terbuka' };
+  const pool = await clients.fetchPool(state.position.pool);
+  const price = poolPrice(pool);
+  if (!price) return { ok: false, detail: `harga ${state.position.name} tidak tersedia, posisi tidak ditutup` };
+  const name = state.position.name;
+  await closePosition(cfg, state, 'manual (dashboard)', price, live);
+  return { ok: true, detail: `posisi ${name} ditutup manual` };
+}
+
 async function managePosition(cfg, state, live) {
   const pos = state.position;
   const pool = await clients.fetchPool(pos.pool);
@@ -181,7 +195,10 @@ async function managePosition(cfg, state, live) {
   pos.lastCheckMs = now;
   pos.oorAboveSinceMs = price > pos.rangeHigh ? (pos.oorAboveSinceMs || now) : null;
   const decision = strategy.manageDecision(pos, { price }, cfg, now);
-  const { pnlPct } = strategy.estimatePnl(pos, price);
+  const { pnlUsd, pnlPct } = strategy.estimatePnl(pos, price);
+  pos.lastPrice = price;
+  pos.lastPnlUsd = pnlUsd;
+  pos.lastPnlPct = pnlPct;
   log(`posisi ${pos.name}: harga ${price} (${((price / pos.entryPrice - 1) * 100).toFixed(2)}% dari entry), PnL est ${pnlPct.toFixed(2)}%, fee $${pos.feeAccruedUsd.toFixed(2)}, reshape ${pos.reshapeCount}x -> ${decision.action} (${decision.reason})`);
   if (decision.action === 'close') {
     await closePosition(cfg, state, decision.reason, price, live);
@@ -298,7 +315,14 @@ function dashboardHtml(cfg, runtime, csrfToken, notice = '', monthParam = '') {
         <div><span>Fee terkumpul</span><strong>${money(Number(pos.feeAccruedUsd || 0))}</strong></div>
         <div><span>Reshape</span><strong>${pos.reshapeCount}x</strong></div>
         <div><span>Dibuka</span><strong>${escapeHtml(new Date(pos.openedAtMs).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }))} WIB</strong></div>
+        <div><span>PnL floating</span><strong class="${cls(Number(pos.lastPnlUsd || 0))}">${signed(Number(pos.lastPnlUsd || 0))} (${Number(pos.lastPnlPct || 0) >= 0 ? '+' : ''}${Number(pos.lastPnlPct || 0).toFixed(2).replace('.', ',')}%)</strong></div>
+        <div><span>Harga vs entry</span><strong>${pos.lastPrice ? ((Number(pos.lastPrice) / Number(pos.entryPrice) - 1) * 100).toFixed(2).replace('.', ',') + '%' : '-'}</strong></div>
       </div>
+      <form method="post" action="/position/close" onsubmit="return confirm('Tutup posisi ${escapeHtml(pos.name)} sekarang di harga pasar?')" style="margin-top:14px">
+        <input type="hidden" name="csrf" value="${csrfToken}">
+        <button type="submit" class="preset" ${st.feeTvlChangeEnabled ? '' : 'disabled'} style="border-color:#5c2626;color:#ff8a8a">Tutup Posisi Manual</button>
+      </form>
+      ${st.feeTvlChangeEnabled ? '' : '<div class="note">Tombol close dinonaktifkan — isi DASHBOARD_PASSWORD untuk mengaktifkan.</div>'}
     </div>` : '<div class="card empty">Tidak ada posisi terbuka</div>';
   const hist = st.history.length ? st.history.slice(0, 10).map((h) => `
     <div class="hrow">
@@ -508,6 +532,32 @@ function createDashboardServer(cfg, runtime = {}, options = {}) {
         res.writeHead(303, { location: `/?saved=${preset}` });
         return res.end();
       }
+      if (req.method === 'POST' && url.pathname === '/position/close') {
+        if (!cfg.dashboardPassword) {
+          res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+          return res.end('Close manual dinonaktifkan: isi DASHBOARD_PASSWORD terlebih dahulu.');
+        }
+        const raw = await readBody(req);
+        const params = (req.headers['content-type'] || '').includes('application/json')
+          ? JSON.parse(raw || '{}')
+          : Object.fromEntries(new URLSearchParams(raw));
+        if (params.csrf !== csrfToken) {
+          res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+          return res.end('token CSRF tidak valid');
+        }
+        if (typeof runtime.closePosition !== 'function') {
+          res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' });
+          return res.end('close manual tidak tersedia');
+        }
+        const result = await runtime.closePosition();
+        log(`close manual dari dashboard: ${result.detail}`);
+        if ((req.headers.accept || '').includes('application/json')) {
+          res.writeHead(result.ok ? 200 : 409, { 'content-type': 'application/json' });
+          return res.end(JSON.stringify(result));
+        }
+        res.writeHead(303, { location: '/' });
+        return res.end();
+      }
       res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
       return res.end('not found');
     } catch (e) {
@@ -542,7 +592,7 @@ async function run(cfg) {
   }
   const active = resolveFeeTvl(cfg);
   log(`DLMM Meteora N5 mulai: mode=${cfg.liveTrading ? 'LIVE' : 'DRY RUN (paper, tanpa wallet/transaksi)'}, modal $${cfg.capitalUsd}, Fee/TVL 30m >= ${active.feeTvl30mPct}% (sumber ${active.source}), screener ${cfg.cycleMinutes} menit, management ${cfg.manageMinutes} menit, data=${cfg.dataDir}`);
-  const runtime = { lastCycle: null };
+  const runtime = { lastCycle: null, closePosition: () => manualClose(cfg, live) };
   startDashboard(cfg, runtime);
   const tick = async () => {
     try { runtime.lastCycle = await cycle(cfg, live); } catch (e) {
@@ -562,4 +612,4 @@ async function run(cfg) {
   loop();
 }
 
-module.exports = { run, cycle, screen, dayPnlUsd, log, createDashboardServer, dashboardStatus, emergencyCooldowns, cooldownFor };
+module.exports = { run, cycle, screen, dayPnlUsd, log, createDashboardServer, dashboardStatus, emergencyCooldowns, cooldownFor, manualClose };

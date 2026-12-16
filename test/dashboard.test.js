@@ -109,3 +109,35 @@ test('cooldown emergency 48 jam memblokir pair yang sama', () => {
   // Setelah 48 jam lewat, cooldown habis.
   assert.equal(emergencyCooldowns(cfg, state, now + 49 * 3600_000).length, 0);
 });
+
+
+test('kartu posisi menampilkan PnL floating dan tombol close manual berfungsi', async () => {
+  const cfg = tmpCfg({ DASHBOARD_PASSWORD: 'rahasia' });
+  fs.writeFileSync(path.join(cfg.dataDir, 'state.json'), JSON.stringify({
+    position: { name: 'BROK-SOL', pool: 'poolA', modalUsd: 100.08, feeAccruedUsd: 0.08,
+      reshapeCount: 1, openedAtMs: Date.now(), entryPrice: 0.001, lastPrice: 0.00095,
+      lastPnlUsd: -1.23, lastPnlPct: -1.23 },
+    history: [], closedPnlUsd: 0,
+  }));
+  let closed = 0;
+  const server = createDashboardServer(cfg,
+    { lastCycle: null, closePosition: async () => { closed += 1; return { ok: true, detail: 'posisi BROK-SOL ditutup manual' }; } },
+    { csrfToken: 'test-csrf' });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const auth = { authorization: basic('rahasia') };
+  try {
+    const html = await (await fetch(base + '/', { headers: auth })).text();
+    assert.match(html, /PnL floating/);
+    assert.match(html, /-\$1\.23/);
+    assert.match(html, /Tutup Posisi Manual/);
+    const bad = await fetch(base + '/position/close', { method: 'POST', headers: { ...auth, 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ csrf: 'salah' }) });
+    assert.equal(bad.status, 403);
+    assert.equal(closed, 0);
+    const res = await fetch(base + '/position/close', { method: 'POST', headers: { ...auth, 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' }, body: new URLSearchParams({ csrf: 'test-csrf' }) });
+    assert.equal(res.status, 200);
+    assert.equal(closed, 1);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
