@@ -60,22 +60,32 @@ async function screen(cfg, state) {
     .sort((a, b) => (strategy.feeTvl30m(b.pool) || 0) - (strategy.feeTvl30m(a.pool) || 0));
   const basic = scored.filter((r) => r.reasons.length === 0);
   log(`screener: ${universe.length} pool dicek, ${basic.length} lolos filter dasar (Fee/TVL 30m >= ${cfg.feeTvl30mPct}%)`);
-  // Ringkasan untuk tab Screener dashboard: 15 pool teratas menurut Fee/TVL.
-  const candidates = scored.slice(0, 15).map(({ pool, reasons }) => {
+  // Ringkasan untuk tab Screener dashboard: 15 pool teratas menurut Fee/TVL,
+  // ditambah pool yang lolos filter dasar bila belum termasuk 15 teratas,
+  // supaya pair yang lolos selalu kelihatan dan bisa ditandai.
+  const shown = scored.slice(0, 15);
+  for (const r of basic) {
+    if (shown.length >= 20) break;
+    if (!shown.some((x) => x.pool.address === r.pool.address)) shown.push(r);
+  }
+  const candidates = shown.map(({ pool, reasons }) => {
     const cd = cooldownFor(pool, cooldowns);
     return {
       name: pool.name,
+      address: pool.address,
       feeTvl30mPct: strategy.feeTvl30m(pool),
       tvlUsd: Number(pool.tvl) || null,
       binStep: Number(pool.pool_config?.bin_step) || null,
+      passBasic: reasons.length === 0 && !cd,
+      passAll: false,
       status: cd
         ? `cooldown emergency sampai ${new Date(cd.untilMs).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })} WIB`
         : (reasons.length ? reasons[0] : 'lolos filter dasar'),
     };
   });
-  const mark = (pool, status) => {
-    const c = candidates.find((x) => x.name === pool.name);
-    if (c) c.status = status;
+  const mark = (pool, status, passAll = false) => {
+    const c = candidates.find((x) => x.address === pool.address);
+    if (c) { c.status = status; if (passAll) c.passAll = true; }
   };
   for (const { pool } of basic.slice(0, 20)) {
     const cd = cooldownFor(pool, cooldowns);
@@ -90,7 +100,7 @@ async function screen(cfg, state) {
     const rr = strategy.rugcheckReasons(report, cfg);
     if (rr.length) { log(`  skip ${pool.name}: ${rr.join('; ')}`); mark(pool, rr[0]); continue; }
     log(`  PASS ${pool.name} fee/TVL30m=${strategy.feeTvl30m(pool).toFixed(2)}% TVL=$${Number(pool.tvl).toFixed(0)}`);
-    mark(pool, 'PASS — dibuka');
+    mark(pool, 'PASS — dibuka', true);
     return { pool, candidates, checked: universe.length, basicPass: basic.length };
   }
   return { pool: null, candidates, checked: universe.length, basicPass: basic.length };
@@ -331,10 +341,11 @@ function dashboardHtml(cfg, runtime, csrfToken, notice = '', monthParam = '') {
     </div>`).join('') : '<div class="empty">Belum ada posisi close</div>';
   const scr = st.screener;
   const scrRows = scr?.candidates?.length ? scr.candidates.map((c) => `
-    <div class="hrow"><span>${escapeHtml(c.name)} <small>TVL $${c.tvlUsd ? Math.round(c.tvlUsd/1000)+'rb' : '-'} · bin ${c.binStep ?? '-'} · ${escapeHtml(c.status)}</small></span>
+    <div class="hrow"><span>${escapeHtml(c.name)}${c.passAll ? ' <span class="badge" style="background:#14301f;color:#3ddc84">PASS — DIBUKA</span>' : (c.passBasic ? ' <span class="badge" style="background:#14301f;color:#3ddc84">LOLOS</span>' : '')} <small>TVL $${c.tvlUsd ? Math.round(c.tvlUsd/1000)+'rb' : '-'} · bin ${c.binStep ?? '-'} · ${escapeHtml(c.status)}</small></span>
     <strong>${c.feeTvl30mPct != null ? fmtPct(Number(c.feeTvl30mPct).toFixed(2)) : '-'}</strong></div>`).join('')
     : '<div class="empty">Belum ada hasil screener</div>';
-  const scrMeta = scr ? `${scr.checked} pool dicek · ${scr.basicPass} lolos filter dasar` : '';
+  const passNames = scr?.candidates?.filter((c) => c.passBasic).map((c) => c.name) || [];
+  const scrMeta = scr ? `${scr.checked} pool dicek · ${scr.basicPass} lolos filter dasar${passNames.length ? ': ' + passNames.join(', ') : ''}` : '';
   // Kalender PnL bulan berjalan (WIB) dari riwayat close.
   const nowWib = new Date(Date.now() + 7 * 3600_000);
   const mp = /^(\d{4})-(\d{2})$/.exec(monthParam || '');
