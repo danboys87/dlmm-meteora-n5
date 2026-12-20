@@ -215,7 +215,7 @@ async function managePosition(cfg, state, live) {
     return;
   }
   if (decision.action === 'reshape') {
-    // Compound fee ke modal, geser range mengikuti harga turun. Tanpa batas jumlah reshape.
+    // Compound fee ke modal, geser range mengikuti harga turun. Maks cfg.maxReshapes kali.
     // Live: tutup posisi lama lalu buka baru di range bergeser (fee ikut ter-compound
     // karena hasil close kembali ke wallet sebelum open ulang).
     pos.compoundedFeeUsd += pos.feeAccruedUsd;
@@ -323,7 +323,7 @@ function dashboardHtml(cfg, runtime, csrfToken, notice = '', monthParam = '') {
       <div class="grid">
         <div><span>Modal</span><strong>${money(Number(pos.modalUsd))}</strong></div>
         <div><span>Fee terkumpul</span><strong>${money(Number(pos.compoundedFeeUsd || 0) + Number(pos.feeAccruedUsd || 0))}</strong></div>
-        <div><span>Reshape</span><strong>${pos.reshapeCount}x</strong></div>
+        <div><span>Reshape</span><strong>${pos.reshapeCount}x/${cfg.maxReshapes ?? 3}</strong></div>
         <div><span>Dibuka</span><strong>${escapeHtml(new Date(pos.openedAtMs).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }))} WIB</strong></div>
         <div><span>PnL floating</span><strong class="${cls(Number(pos.lastPnlUsd || 0))}">${signed(Number(pos.lastPnlUsd || 0))} (${Number(pos.lastPnlPct || 0) >= 0 ? '+' : ''}${Number(pos.lastPnlPct || 0).toFixed(2).replace('.', ',')}%)</strong></div>
         <div><span>Harga vs entry</span><strong>${pos.lastPrice ? ((Number(pos.lastPrice) / Number(pos.entryPrice) - 1) * 100).toFixed(2).replace('.', ',') + '%' : '-'}</strong></div>
@@ -456,8 +456,8 @@ function dashboardHtml(cfg, runtime, csrfToken, notice = '', monthParam = '') {
     <div class="card"><ul class="rules">
       <li>Modal $${st.capitalUsd} · 1 posisi · 50% Spot + 50% Bid-Ask ke -50%</li>
       <li>Fee/TVL 30m ≥ ${fmtPct(st.feeTvl30mPct)} · TVL ≥ $10rb · bin step 100–400</li>
-      <li>Reshape tiap turun 5 bin + compound fee</li>
-      <li>TP +20% · emergency -30% · maks hold 12 jam</li>
+      <li>Reshape tiap turun ${cfg.reshapeBins} bin + compound fee, maks ${cfg.maxReshapes ?? 3}x</li>
+      <li>TP +${cfg.tpPnlPct}% · emergency -${cfg.emergencyDropPct}% · maks hold ${cfg.maxHoldHours} jam</li>
       <li>Out-of-range atas 1 jam → close</li>
       <li>Pair kena emergency → cooldown ${cfg.emergencyCooldownHours ?? 48} jam, tidak dibuka lagi</li>
     </ul></div>

@@ -151,6 +151,9 @@ function manageDecision(pos, snap, cfg, nowMs = Date.now()) {
   const moved = binsMoved(pos.binStep, pos.entryPrice, price);
   const anchor = pos.lastReshapeBinOffset || 0;
   if (moved <= anchor - cfg.reshapeBins) {
+    if ((pos.reshapeCount || 0) >= (cfg.maxReshapes ?? 3)) {
+      return { action: 'hold', reason: `reshape maks ${cfg.maxReshapes ?? 3}x tercapai, range dibiarkan` };
+    }
     return { action: 'reshape', reason: `active bin turun ${anchor - moved} bin`, binOffset: moved };
   }
   return { action: 'hold', reason: 'dalam range' };

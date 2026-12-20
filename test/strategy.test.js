@@ -104,19 +104,24 @@ function pos(over = {}) {
     oorAboveSinceMs: null, openedAtMs: now, ...over,
   };
 }
-test('management: emergency -30%, TP +20%, maks hold 12j', () => {
-  assert.equal(s.manageDecision(pos(), { price: 69 }, cfg, now).action, 'close');
+test('management: emergency -20%, TP +20%, maks hold 12j', () => {
+  assert.equal(cfg.emergencyDropPct, 20);
+  assert.equal(s.manageDecision(pos(), { price: 79 }, cfg, now).action, 'close');
+  assert.notEqual(s.manageDecision(pos(), { price: 81 }, cfg, now).reason, 'emergency stop -20%');
   assert.equal(s.manageDecision(pos({ feeAccruedUsd: 25 }), { price: 100 }, cfg, now).action, 'close');
   assert.equal(s.manageDecision(pos({ openedAtMs: now - 13 * 3600_000 }), { price: 100 }, cfg, now).action, 'close');
 });
-test('management: reshape tiap turun 5 bin, tanpa batas jumlah', () => {
+test('management: reshape tiap turun 5 bin, maks 3x', () => {
   const p5 = 100 * s.binPriceFactor(100, -5);
   const d = s.manageDecision(pos(), { price: p5 }, cfg, now);
   assert.equal(d.action, 'reshape');
-  // sudah reshape berkali-kali tetap reshape lagi
+  // reshape ke-3 masih boleh, sesudah 3x tidak reshape lagi
   const pMany = 100 * s.binPriceFactor(100, -20);
-  const d2 = s.manageDecision(pos({ lastReshapeBinOffset: -15 }), { price: pMany }, cfg, now);
+  const d2 = s.manageDecision(pos({ lastReshapeBinOffset: -15, reshapeCount: 2 }), { price: pMany }, cfg, now);
   assert.equal(d2.action, 'reshape');
+  assert.equal(cfg.maxReshapes, 3);
+  const d3 = s.manageDecision(pos({ lastReshapeBinOffset: -15, reshapeCount: 3 }), { price: pMany }, cfg, now);
+  assert.equal(d3.action, 'hold');
   const p4 = 100 * s.binPriceFactor(100, -4);
   assert.equal(s.manageDecision(pos(), { price: p4 }, cfg, now).action, 'hold');
 });

@@ -47,8 +47,9 @@ function loadConfig(env = process.env) {
     rangeDownPct: num(env, 'RANGE_DOWN_PCT', 50),
     upperBufferBins: num(env, 'UPPER_BUFFER_BINS', 5),
     reshapeBins: num(env, 'RESHAPE_BINS', 5),
+    maxReshapes: num(env, 'MAX_RESHAPES', 3),
     tpPnlPct: num(env, 'TP_PNL_PCT', 20),
-    emergencyDropPct: num(env, 'EMERGENCY_DROP_PCT', 30),
+    emergencyDropPct: num(env, 'EMERGENCY_DROP_PCT', 20),
     maxHoldHours: num(env, 'MAX_HOLD_HOURS', 12),
     oorAboveMinutes: num(env, 'OOR_ABOVE_MINUTES', 60),
     // Pair/pool yang kena emergency stop tidak dibuka lagi selama masa ini.

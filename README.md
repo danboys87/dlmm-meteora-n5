@@ -16,10 +16,11 @@ sendiri oleh pemilik wallet sebagai sealed variable di Railway.
 - Bentuk posisi: **50% Spot + 50% Bid-Ask**, satu sisi ke bawah sekitar **-50%**
   dari entry (buffer atas 5 bin).
 - **Reshape** tiap active bin turun **5 bin** dari entry/reshape terakhir, fee
-  di-compound ke modal, **tanpa batas jumlah reshape**. Di live, reshape =
+  di-compound ke modal, **maks 3x reshape** (`MAX_RESHAPES`); sesudah itu range
+  dibiarkan sampai exit rule lain kena. Di live, reshape =
   close posisi lama lalu buka baru di range bergeser (hasil close, termasuk fee,
   kembali ke wallet sebelum open ulang).
-- Exit: **TP +20%** PnL, **emergency stop -30%** dari harga entry,
+- Exit: **TP +20%** PnL, **emergency stop -20%** dari harga entry,
   **maks hold 12 jam**, **out-of-range atas 1 jam** berturut-turut.
 - **Cooldown emergency**: pair/pool yang kena emergency stop tidak dibuka
   lagi selama **48 jam** (2x24 jam, `EMERGENCY_COOLDOWN_HOURS`), dihitung
