@@ -354,7 +354,7 @@ function dashboardHtml(cfg, runtime, csrfToken, notice = '', monthParam = '') {
     </div>`).join('') : '<div class="empty">Belum ada posisi close</div>';
   const scr = st.screener;
   const scrRows = scr?.candidates?.length ? scr.candidates.map((c) => `
-    <div class="hrow"><span>${escapeHtml(c.name)}${c.passAll ? ' <span class="badge" style="background:#14301f;color:#3ddc84">PASS — DIBUKA</span>' : (c.passBasic ? ' <span class="badge" style="background:#14301f;color:#3ddc84">LOLOS</span>' : '')} <small>TVL $${c.tvlUsd ? Math.round(c.tvlUsd/1000)+'rb' : '-'} · bin ${c.binStep ?? '-'} · ${escapeHtml(c.status)}</small></span>
+    <div class="hrow"><span>${escapeHtml(c.name)}${c.passAll ? ' <span class="badge" style="background:#14301f;color:#3ddc84">PASS — DIBUKA</span>' : (c.passBasic ? ' <span class="badge" style="background:#3a2f14;color:#e3b341">LOLOS DASAR</span>' : '')} <small>TVL $${c.tvlUsd ? Math.round(c.tvlUsd/1000)+'rb' : '-'} · bin ${c.binStep ?? '-'} · ${escapeHtml(c.status)}</small></span>
     <strong>${c.feeTvl30mPct != null ? fmtPct(Number(c.feeTvl30mPct).toFixed(2)) : '-'}</strong></div>`).join('')
     : '<div class="empty">Belum ada hasil screener</div>';
   const passNames = scr?.candidates?.filter((c) => c.passBasic).map((c) => c.name) || [];
