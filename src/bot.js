@@ -5,7 +5,7 @@ const strategy = require('./strategy');
 const clients = require('./clients');
 const { FEE_TVL_PRESETS } = require('./config');
 const { loadState, saveState, killSwitchFile } = require('./state');
-const { effectiveConfig, resolveFeeTvl, saveFeeTvlPreset, normalizeFeeTvlPreset } = require('./settings');
+const { effectiveConfig, resolveFeeTvl, resolveEmergency, saveFeeTvlPreset, saveEmergencyPreset, normalizeFeeTvlPreset, normalizeEmergencyPreset, EMERGENCY_PRESETS } = require('./settings');
 
 function log(msg) {
   console.log(`[${new Date().toISOString()}] ${msg}`);
@@ -278,6 +278,7 @@ function fmtPct(v) { return String(v).replace('.', ',') + '%'; }
 function dashboardStatus(cfg, runtime = {}) {
   const state = loadState(cfg);
   const { feeTvl30mPct, source } = resolveFeeTvl(cfg);
+  const em = resolveEmergency(cfg);
   return {
     mode: cfg.liveTrading ? 'LIVE' : 'DRY RUN (paper)',
     capitalUsd: cfg.capitalUsd,
@@ -285,6 +286,9 @@ function dashboardStatus(cfg, runtime = {}) {
     feeTvlSource: source,
     feeTvlPresets: FEE_TVL_PRESETS,
     feeTvlChangeEnabled: Boolean(cfg.dashboardPassword),
+    emergencyDropPct: em.emergencyDropPct,
+    emergencySource: em.source,
+    emergencyPresets: EMERGENCY_PRESETS,
     equityUsd: cfg.capitalUsd + state.closedPnlUsd,
     closedPnlUsd: state.closedPnlUsd,
     closedCount: state.history.length,
@@ -310,6 +314,15 @@ function dashboardHtml(cfg, runtime, csrfToken, notice = '', monthParam = '') {
       <input type="hidden" name="csrf" value="${csrfToken}">
       <button type="submit" name="feeTvl30mPct" value="${preset}" ${disabled ? 'disabled' : ''}
         class="preset${active ? ' active' : ''}">${fmtPct(preset)}${active ? ' (aktif)' : ''}</button>
+    </form>`;
+  }).join('');
+  const emButtons = EMERGENCY_PRESETS.map((preset) => {
+    const active = preset === st.emergencyDropPct;
+    const disabled = !st.feeTvlChangeEnabled;
+    return `<form method="post" action="/settings/emergency">
+      <input type="hidden" name="csrf" value="${csrfToken}">
+      <button type="submit" name="emergencyDropPct" value="${preset}" ${disabled ? 'disabled' : ''}
+        class="preset${active ? ' active' : ''}">-${preset}%${active ? ' (aktif)' : ''}</button>
     </form>`;
   }).join('');
   const last = st.lastCycle
@@ -432,9 +445,6 @@ function dashboardHtml(cfg, runtime, csrfToken, notice = '', monthParam = '') {
     <div><span>Menang/Kalah</span><strong>${wins}/${losses}</strong></div>
   </div></div>
   ${posCard}
-  <h2>Fee/TVL 30m</h2>
-  <div class="presets">${buttons}</div>
-  ${st.feeTvlChangeEnabled ? '' : '<div class="note">Perubahan dinonaktifkan — isi DASHBOARD_PASSWORD untuk mengaktifkan tombol.</div>'}
   <h2>Riwayat close</h2>
   <div class="card">${hist}</div>
   </section>
@@ -457,10 +467,15 @@ function dashboardHtml(cfg, runtime, csrfToken, notice = '', monthParam = '') {
       <li>Modal $${st.capitalUsd} · 1 posisi · 50% Spot + 50% Bid-Ask ke -50%</li>
       <li>Fee/TVL 30m ≥ ${fmtPct(st.feeTvl30mPct)} · TVL ≥ $10rb · bin step 100–400</li>
       <li>Reshape tiap turun ${cfg.reshapeBins} bin + compound fee, maks ${cfg.maxReshapes ?? 3}x</li>
-      <li>TP +${cfg.tpPnlPct}% · emergency -${cfg.emergencyDropPct}% · maks hold ${cfg.maxHoldHours} jam</li>
+      <li>TP +${cfg.tpPnlPct}% · emergency -${st.emergencyDropPct}% · maks hold ${cfg.maxHoldHours} jam</li>
       <li>Out-of-range atas 1 jam → close</li>
       <li>Pair kena emergency → cooldown ${cfg.emergencyCooldownHours ?? 48} jam, tidak dibuka lagi</li>
     </ul></div>
+    <h2>Fee/TVL 30m</h2>
+    <div class="presets">${buttons}</div>
+    <h2>Emergency stop</h2>
+    <div class="presets">${emButtons}</div>
+    ${st.feeTvlChangeEnabled ? '' : '<div class="note">Perubahan dinonaktifkan — isi DASHBOARD_PASSWORD untuk mengaktifkan tombol.</div>'}
   </section>
   <div class="foot">Siklus terakhir: ${last} · <a href="/api/status">JSON</a></div>
 </div>
@@ -507,7 +522,9 @@ function createDashboardServer(cfg, runtime = {}, options = {}) {
       if (req.method === 'GET' && url.pathname === '/') {
         const notice = url.searchParams.get('saved')
           ? `Ambang Fee/TVL 30m disimpan: ${fmtPct(url.searchParams.get('saved'))}. Berlaku mulai siklus berikutnya.`
-          : '';
+          : url.searchParams.get('savedEmergency')
+            ? `Emergency stop disimpan: -${url.searchParams.get('savedEmergency')}%. Berlaku mulai siklus berikutnya.`
+            : '';
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         return res.end(dashboardHtml(cfg, runtime, csrfToken, notice, url.searchParams.get('month') || ''));
       }
@@ -540,7 +557,34 @@ function createDashboardServer(cfg, runtime = {}, options = {}) {
           res.writeHead(200, { 'content-type': 'application/json' });
           return res.end(JSON.stringify({ ok: true, feeTvl30mPct: preset, source: 'dashboard', appliesFrom: 'next-cycle' }));
         }
-        res.writeHead(303, { location: `/?saved=${preset}` });
+        res.writeHead(303, { location: `/?saved=${preset}#strategi` });
+        return res.end();
+      }
+      if (req.method === 'POST' && url.pathname === '/settings/emergency') {
+        if (!cfg.dashboardPassword) {
+          res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+          return res.end('Perubahan emergency dinonaktifkan: isi DASHBOARD_PASSWORD terlebih dahulu.');
+        }
+        const raw = await readBody(req);
+        const params = (req.headers['content-type'] || '').includes('application/json')
+          ? JSON.parse(raw || '{}')
+          : Object.fromEntries(new URLSearchParams(raw));
+        if (params.csrf !== csrfToken) {
+          res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+          return res.end('token CSRF tidak valid');
+        }
+        const preset = normalizeEmergencyPreset(params.emergencyDropPct);
+        if (preset == null) {
+          res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' });
+          return res.end(`Emergency stop harus salah satu preset ${EMERGENCY_PRESETS.join('/')}%.`);
+        }
+        saveEmergencyPreset(cfg, preset);
+        log(`emergency stop diubah dari dashboard menjadi -${preset}% (berlaku siklus berikutnya)`);
+        if ((req.headers.accept || '').includes('application/json')) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true, emergencyDropPct: preset, source: 'dashboard', appliesFrom: 'next-cycle' }));
+        }
+        res.writeHead(303, { location: `/?savedEmergency=${preset}#strategi` });
         return res.end();
       }
       if (req.method === 'POST' && url.pathname === '/position/close') {

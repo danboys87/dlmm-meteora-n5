@@ -141,3 +141,38 @@ test('kartu posisi menampilkan PnL floating dan tombol close manual berfungsi', 
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test('Fee/TVL dan emergency -20/-30 tampil di tab Strategi, bukan Dashboard', async () => {
+  const cfg = tmpCfg({ EMERGENCY_DROP_PCT: '30', DASHBOARD_PASSWORD: 'rahasia' });
+  const { resolveEmergency } = require('../src/settings');
+  await withServer(cfg, async (base) => {
+    const auth = { authorization: basic('rahasia') };
+    const page = await (await fetch(base + '/', { headers: auth })).text();
+    const dash = page.split('id="tab-dashboard"')[1].split('id="tab-screener"')[0];
+    const strat = page.split('id="tab-strategi"')[1];
+    assert.doesNotMatch(dash, /Fee\/TVL 30m/);
+    assert.match(strat, /Fee\/TVL 30m/);
+    assert.match(strat, /Emergency stop/);
+    assert.match(strat, /-20%/);
+    assert.match(strat, /-30% \(aktif\)/);
+    // Pilihan dashboard mengoverride env 30 dan persisten.
+    const res = await fetch(`${base}/settings/emergency`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json', ...auth },
+      body: new URLSearchParams({ emergencyDropPct: '20', csrf: 'test-csrf' }),
+    });
+    assert.equal(res.status, 200);
+    assert.deepEqual(resolveEmergency(cfg), { emergencyDropPct: 20, source: 'dashboard' });
+    assert.equal(effectiveConfig(cfg).emergencyDropPct, 20);
+    // Menyimpan Fee/TVL tidak menghapus pilihan emergency, dan sebaliknya.
+    assert.equal((await postFee(base, 0.5, auth)).status, 200);
+    assert.deepEqual(resolveEmergency(cfg), { emergencyDropPct: 20, source: 'dashboard' });
+    assert.deepEqual(resolveFeeTvl(cfg), { feeTvl30mPct: 0.5, source: 'dashboard' });
+    const bad = await fetch(`${base}/settings/emergency`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json', ...auth },
+      body: new URLSearchParams({ emergencyDropPct: '25', csrf: 'test-csrf' }),
+    });
+    assert.equal(bad.status, 400);
+  });
+});
